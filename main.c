@@ -217,6 +217,8 @@ PID pid_move_R = {0};
 #define MPU6500_I2C_ADDR    (0x68 << 1)
 #define MPU6500_IO_TIMEOUT_MS 5U
 #define MPU6500_GYRO_LSB_PER_DPS 65.5f
+#define GYRO_Z_GAIN 0.91f          // 手动转向与轮编码器对比，陀螺仪转角约偏大一成
+#define GYRO_Z_DEADBAND_DPS 0.30f  // 静止时约 0.12 °/s 的零漂不应累积成航向
 #define MPU6500_CAL_MIN_SAMPLES 80U
 #define MPU6500_CAL_MAX_RAW 655
 #define WHO_AM_I            0x75
@@ -247,10 +249,12 @@ int yaw_dec = 0;
 #define LS_HEADER2      0x05
 #define LS_F_LEN        84
 #define LS_DENSE_SAMPLES 40U
-#define LS_SAMPLE_STRIDE 2U
-#define LS_SAMPLED_POINTS (LS_DENSE_SAMPLES / LS_SAMPLE_STRIDE)
+#define LS_SAMPLED_POINTS LS_DENSE_SAMPLES
 #define LS_SCAN_POINTS RADAR_BINS
 #define LS_MIN_MAP_RANGE_MM 25U
+// 实测同一正前方墙面：尺量 500/700/1000 mm，Dense 原始回波约 804/992/1285 mm。
+// 以约 295 mm 固定偏差校正；近于该偏差的非零回波保留为近距离障碍。
+#define LS_RANGE_BIAS_MM 295U
 
 #define UART4_RX_BUF_LEN 256
 uint8_t uart4_rx_dma_buf[UART4_RX_BUF_LEN];
@@ -277,9 +281,10 @@ int radar_ready = 0;
 #define WHEEL_BASE      0.174f     // 两轮间距 (m)
 #define WHEEL_CIRCUMFERENCE (2.0f * 3.14159265358979f * WHEEL_RADIUS)
 #define SPEED_REFERENCE_DIST_PER_TICK (WHEEL_CIRCUMFERENCE / SPEED_REFERENCE_COUNTS_PER_REV)
-// 地面直线手推 500 mm 的实测计数。
-#define DIST_PER_TICK_L (0.500f / 1699.0f)
-#define DIST_PER_TICK_R (0.500f / 1435.0f)
+// 地面沿车头方向直线手推 600 mm：左轮 +2210、右轮 -2236 计数。
+// speed_R 已在 Encoder_Update() 中反号，此处两侧均使用正的每计数行进距离。
+#define DIST_PER_TICK_L (0.600f / 2210.0f)
+#define DIST_PER_TICK_R (0.600f / 2236.0f)
 
 float dt_odom = 0.01f;
 
@@ -315,6 +320,36 @@ int odom_dec = 0;
 #define ODOM_TARGET_CHANGE_DEG	  25.0f   // 目标点变化超过前方15度就重置加速
 #define ODOM_STEER_PER_MAX        40	  // 转向的最大功率
 #define ODOM_MOVE_PER_MIN         8	      // 直走的最小功率
+
+#define POSITION_MODE              3
+#define POSITION_RELATIVE_MODE     8
+#define POSITION_RETURN_MODE       10
+#define POSITION_STALL_MS          1500U
+#define POSITION_PROGRESS_MM       8.0f
+#define POSITION_PROGRESS_DEG      2.0f
+#define POSITION_ALIGN_DEG         18.0f
+#define POSITION_REALIGN_DEG       28.0f
+#define POSITION_TURN_RESUME_DEG   10.0f
+#define POSITION_SLOW_DIST_MM     160.0f
+#define POSITION_SLOW_MIN_PER      18
+#define POSITION_LOOKAHEAD_MM     250.0f
+#define POSITION_MAX_CORRECTION   15.0f
+#define POSITION_ASSIST_DELAY_MS   100U
+#define POSITION_ASSIST_STEP_MS    100U
+#define POSITION_ASSIST_START      40
+#define POSITION_ASSIST_STEP       10
+#define POSITION_ASSIST_MAX        100
+#define POSITION_WHEEL_SYNC_GAIN   2.0f
+#define POSITION_WHEEL_SYNC_MAX    18
+#define RETURN_LOOKAHEAD_MM        170.0f
+#define RETURN_MAX_CORRECTION_DEG  20.0f
+#define RETURN_ALIGN_TOL_DEG       3.5f
+#define RETURN_ALIGN_SETTLE_DPS    8.0f
+#define RETURN_ALIGN_SETTLE_MS     180U
+#define RETURN_ALIGN_TIMEOUT_MS    8000U
+#define RETURN_ALIGN_MAX_TRIMS     2U
+#define RETURN_ALIGN_TRIM_POWER    55
+static uint32_t position_request;
 
 //屏幕刷新相关变量
 char oledData [512] = "";
@@ -449,8 +484,15 @@ uint8_t nav_target_valid = 0;
 #define MISSION_TURN_MAX_PER 65
 #define MISSION_TURN_SLOW_MIN_PER 55
 #define MISSION_TURN_SLOW_DEG 45.0f
+#define MISSION_TRAIL_POINTS 160
+#define MISSION_TRAIL_STEP_MM 100
+#define MISSION_TRAIL_LOOKAHEAD_MM 500
 #define MANUAL_TURN_TOLERANCE_DEG 3.0f
+#define MANUAL_TURN_COAST_TIME_S 0.17f  // 实车转向停电后的惯性角，约等于当前角速度乘 0.17 s
+#define MANUAL_TURN_STOP_LEAD_MAX_DEG 24.0f
 #define MANUAL_TURN_TIMEOUT_MS 12000U
+#define MANUAL_TURN_ASSIST_DELAY_MS 250U
+#define MANUAL_TURN_RELATIVE_FLAG 4
 static uint32_t manual_turn_request;
 #define MAP_FLAGS_BYTES ((MAP_W * MAP_H + 7) / 8)
 
@@ -480,6 +522,10 @@ static struct {
     AStarNode frontier;
     uint8_t has_frontier;
     uint8_t visited[MAP_FLAGS_BYTES];
+    WorldPoint trail[MISSION_TRAIL_POINTS];
+    uint16_t trail_count;
+    int16_t trail_index;
+    uint8_t follow_trail;
 } mission;
 
 /* USER CODE END PV */
@@ -574,6 +620,11 @@ static inline int clamp(int v, int vmin, int vmax)
     if(v < vmin) return vmin;
     if(v > vmax) return vmax;
     return v;
+}
+
+static inline int Position_IsMoveMode(int mode)
+{
+    return mode == POSITION_MODE || mode == POSITION_RELATIVE_MODE || mode == POSITION_RETURN_MODE;
 }
 
 // TIM3/TIM4 的周期均为 100 计数，比较值等于占空比百分数。
@@ -716,8 +767,11 @@ void PID_Reset(PID *pid)
 }
 
 //PID陀螺仪辅助前进 前进目标速度 实际左轮速度 实际右轮速度 目标沿的角度 实际角度
-void PID_Move_Gyro(PID *pid_yaw, PID *pid_speed_L, PID *pid_speed_R, int speed, int speed_L, int speed_R, float target_yaw, float current_yaw)
+static void PID_Move_Gyro_WithAssist(PID *pid_yaw, PID *pid_speed_L, PID *pid_speed_R,
+                                   int speed, float speed_L, float speed_R, float target_yaw,
+                                   float current_yaw, int assist, int position_mode)
 {
+	const int in_position = position_mode != 0;
 	int base_speed = speed * 40 / 100;		//此处需要用轮速进行PID计算，100占空比时对应的10ms一次循环的轮速大约是40
 
     float yaw_error = target_yaw - current_yaw;
@@ -733,11 +787,24 @@ void PID_Move_Gyro(PID *pid_yaw, PID *pid_speed_L, PID *pid_speed_R, int speed, 
     if(diff_limit < 3.0f) diff_limit = 3.0f;
     if(diff_limit > 15.0f) diff_limit = 15.0f;
 
+    if (in_position)
+    {
+        // 小角度用有限的轮速差修正，角速度反馈用于压住摆头。
+        yaw_error = remainderf(target_yaw - current_yaw, 360.0f);
+        diff = -0.32f * yaw_error + 0.06f * filtered_gyro_z;
+        diff_limit = 0.25f * base_speed;
+    }
+
     if(diff > diff_limit) diff = diff_limit;
     if(diff < -diff_limit) diff = -diff_limit;
 
-    int target_speed_L = base_speed - diff;
-    int target_speed_R = base_speed + diff;
+    float target_speed_L = base_speed - diff;
+    float target_speed_R = base_speed + diff;
+    if (!in_position)
+    {
+        target_speed_L = (int)target_speed_L;
+        target_speed_R = (int)target_speed_R;
+    }
 
     PID_Calc2(pid_speed_L, target_speed_L, speed_L);
     PID_Calc2(pid_speed_R, target_speed_R, speed_R);
@@ -763,7 +830,29 @@ void PID_Move_Gyro(PID *pid_yaw, PID *pid_speed_L, PID *pid_speed_R, int speed, 
         pid_yaw->integral = 0.0f;
     }
 
+    if (assist > 0)
+    {
+        if (target_speed_L > 0 && speed_L < target_speed_L && left_pwm < assist) left_pwm = assist;
+        if (target_speed_R > 0 && speed_R < target_speed_R && right_pwm < assist) right_pwm = assist;
+    }
+    if ((position_mode == POSITION_RELATIVE_MODE || position_mode == POSITION_RETURN_MODE) && base_speed > 0)
+    {
+        // 起步时两轮克服静摩擦的时刻可能不同。轮速差反馈放在助力之后，
+        // 这样助力不会盖住平衡修正，同时保留航向控制所要求的差速。
+        float error = (target_speed_L - target_speed_R) - (speed_L - speed_R);
+        int balance = clamp((int)(error * POSITION_WHEEL_SYNC_GAIN),
+                            -POSITION_WHEEL_SYNC_MAX, POSITION_WHEEL_SYNC_MAX);
+        left_pwm = clamp(left_pwm + balance, 0, 100);
+        right_pwm = clamp(right_pwm - balance, 0, 100);
+    }
     Motor_Move(left_pwm, right_pwm);
+}
+
+void PID_Move_Gyro(PID *pid_yaw, PID *pid_speed_L, PID *pid_speed_R, int speed,
+                   int speed_L, int speed_R, float target_yaw, float current_yaw)
+{
+    PID_Move_Gyro_WithAssist(pid_yaw, pid_speed_L, pid_speed_R, speed,
+                            speed_L, speed_R, target_yaw, current_yaw, 0, 0);
 }
 
 //PID陀螺仪绝对角度 目标转向角度 实际角度
@@ -808,32 +897,49 @@ void PID_Steer_Abs2(PID *pid, int speed, float target_yaw, float current_yaw)
     }
 }
 
-static void Manual_Turn_Update(int speed, float target_yaw, float heading)
+static void Manual_Turn_Update(int speed, float angle, int relative, float heading)
 {
     static uint32_t request;
     static uint32_t start_tick;
     static uint32_t progress_tick;
     static float progress_heading;
+    static float previous_heading;
+    static float remaining;
     static uint8_t finished = 1;
+    static int turn_direction = 1;
+    static int turn_assist;
 
     uint32_t now = osKernelGetTickCount();
-    float error = remainderf(target_yaw - heading, 360.0f);
-    int direction = error > 0.0f ? 1 : -1;
     if (request != manual_turn_request)
     {
         request = manual_turn_request;
         start_tick = progress_tick = now;
         progress_heading = heading;
-        finished = 0;
+        previous_heading = heading;
+        float turn = relative ? angle : remainderf(angle - heading, 360.0f);
+        turn_direction = turn >= 0.0f ? 1 : -1;
+        remaining = fabsf(turn);
+        finished = relative && remaining > 180.0f;
+        turn_assist = 0;
+    }
+    else if (!finished)
+    {
+        // 累计实际转角。跨过 0/360° 时只计两次采样间的角度变化。
+        remaining -= turn_direction * remainderf(heading - previous_heading, 360.0f);
+        previous_heading = heading;
     }
 
-    if (direction * remainderf(heading - progress_heading, 360.0f) >= MISSION_TURN_PROGRESS_DEG)
+    if (turn_direction * remainderf(heading - progress_heading, 360.0f) >= MISSION_TURN_PROGRESS_DEG)
     {
         progress_heading = heading;
         progress_tick = now;
     }
     uint32_t no_progress_ms = now - progress_tick;
-    if (speed <= 0 || fabsf(error) <= MANUAL_TURN_TOLERANCE_DEG ||
+    float stop_lead = MANUAL_TURN_TOLERANCE_DEG +
+                      fabsf(filtered_gyro_z) * MANUAL_TURN_COAST_TIME_S;
+    if (stop_lead > MANUAL_TURN_STOP_LEAD_MAX_DEG)
+        stop_lead = MANUAL_TURN_STOP_LEAD_MAX_DEG;
+    if (speed <= 0 || remaining <= stop_lead ||
         no_progress_ms >= MISSION_TURN_STALL_MS || now - start_tick >= MANUAL_TURN_TIMEOUT_MS)
         finished = 1;
 
@@ -844,9 +950,18 @@ static void Manual_Turn_Update(int speed, float target_yaw, float heading)
     }
 
     int limit = clamp(speed, 0, 100);
+    if (no_progress_ms >= MANUAL_TURN_ASSIST_DELAY_MS)
+    {
+        uint32_t elapsed = no_progress_ms - MANUAL_TURN_ASSIST_DELAY_MS;
+        int assist = MISSION_TURN_START_PER + (int)(elapsed / MISSION_TURN_STEP_MS) * MISSION_TURN_STEP_PER;
+        assist = clamp(assist, 0, MISSION_TURN_MAX_PER);
+        // 本次转向保留已经用到的助力，避免起转后掉回无法带动电机的输出。
+        if (assist > turn_assist) turn_assist = assist;
+    }
+    if (turn_assist > limit) limit = turn_assist;
     // 起步加速按本次转向的持续时间计算，转角进展只刷新停转保护。
     int power = MISSION_TURN_START_PER + (int)((now - start_tick) / MISSION_TURN_STEP_MS) * MISSION_TURN_STEP_PER;
-    int command = direction * clamp(power, 0, limit);
+    int command = turn_direction * clamp(power, 0, limit);
     Motor_Turn(command);
 }
 
@@ -950,9 +1065,11 @@ uint8_t MPU6500_YawUpdate(I2C_HandleTypeDef *hi2c, const MPU6500_Calib *calib)
 
     int16_t gyro_z = gyro_raw[2] - calib->gyro_bias[2];
 
-    float gyro_z_dps = (float)gyro_z / MPU6500_GYRO_LSB_PER_DPS;
+    float gyro_z_dps = ((float)gyro_z / MPU6500_GYRO_LSB_PER_DPS) * GYRO_Z_GAIN;
 
     filtered_gyro_z = GYRO_ALPHA * gyro_z_dps + (1.0f - GYRO_ALPHA) * filtered_gyro_z;
+    if (fabsf(filtered_gyro_z) < GYRO_Z_DEADBAND_DPS)
+        filtered_gyro_z = 0.0f;
 
     yaw_deg += filtered_gyro_z * dt_gyro;
 
@@ -1011,8 +1128,10 @@ void LS_DataHandle(void)
         {
             float sample_angle = previous_angle + angle_step * i;
             if (sample_angle >= 360.0f) sample_angle -= 360.0f;
-            uint16_t distance = previous_ranges[i];
-            if (distance < LS_MIN_MAP_RANGE_MM) continue;
+            uint16_t raw_distance = previous_ranges[i];
+            if (raw_distance < LS_MIN_MAP_RANGE_MM) continue;
+            uint16_t distance = raw_distance > LS_RANGE_BIAS_MM + LS_MIN_MAP_RANGE_MM
+                              ? raw_distance - LS_RANGE_BIAS_MM : LS_MIN_MAP_RANGE_MM;
             unsigned bin = (unsigned)(sample_angle / 2.0f + 0.5f) % RADAR_BINS;
             if (scan[bin].distance == 0U || distance < scan[bin].distance)
             {
@@ -1031,7 +1150,8 @@ void LS_DataHandle(void)
 
     for (unsigned i = 0; i < LS_SAMPLED_POINTS; i++)
     {
-        unsigned offset = 4U + i * LS_SAMPLE_STRIDE * 2U;
+        // Dense 帧的 40 个 uint16_t 距离紧接 4 字节帧头，全部参与识别。
+        unsigned offset = 4U + i * 2U;
         previous_ranges[i] = (uint16_t)uart4_rx_buf[offset] |
                              ((uint16_t)uart4_rx_buf[offset + 1U] << 8);
     }
@@ -1156,6 +1276,7 @@ void BLE_DataHandle(uint8_t *data)
     if (val2 < -10000 || val2 > 10000) return;
     if (val3 < -10000 || val3 > 10000) return;
     if (val4 < -10000 || val4 > 10000) return;
+    if (val1 == POSITION_RETURN_MODE && (val3 != 0 || val4 != 0)) return;
 
     if (val1 == 7)
     {
@@ -1178,6 +1299,7 @@ void BLE_DataHandle(uint8_t *data)
         ble_val3 = val3;
         ble_val4 = val4;
         if (val1 == 2) ++manual_turn_request;
+        if (Position_IsMoveMode(val1)) ++position_request;
     }
 
     memset(bleData, 0, sizeof(bleData));
@@ -1265,6 +1387,74 @@ static int Mission_FrontNear(void)
     return map_front_mm && map_front_mm < MISSION_FRONT_STOP_MM;
 }
 
+// 回程先原地对准。计时分别用于加速、无进展保护，以及停转后确认航向。
+// 返回 1 表示可以直行，0 表示还在对准，-1 表示本次不能对准。
+static int Position_ReturnAlign(int reset, float error, float heading)
+{
+    static uint32_t started, ramp_tick, progress_tick, settle_tick;
+    static float progress_heading;
+    static unsigned trims;
+    static int direction;
+    static uint8_t settling;
+    uint32_t now = osKernelGetTickCount();
+
+    if (reset)
+    {
+        started = ramp_tick = progress_tick = now;
+        progress_heading = heading;
+        direction = error >= 0.0f ? 1 : -1;
+        settling = 0;
+        trims = 0;
+    }
+
+    if (now - started >= RETURN_ALIGN_TIMEOUT_MS) return -1;
+    if (settling)
+    {
+        Motor_Move(0, 0);
+        if (now - settle_tick < RETURN_ALIGN_SETTLE_MS || fabsf(filtered_gyro_z) > RETURN_ALIGN_SETTLE_DPS)
+            return 0;
+        if (fabsf(error) <= RETURN_ALIGN_TOL_DEG) return 1;
+        if (trims >= RETURN_ALIGN_MAX_TRIMS) return -1;
+
+        ++trims;
+        settling = 0;
+        ramp_tick = progress_tick = now;
+        progress_heading = heading;
+        direction = error >= 0.0f ? 1 : -1;
+    }
+
+    // 接近 180° 时保持选定的掉头方向，即使角度回绕到另一侧。
+    float remaining = direction * error;
+    if (remaining < -90.0f) remaining += 360.0f;
+    float projected_rate = fmaxf(0.0f, direction * filtered_gyro_z);
+    float coast_time = trims ? 0.10f : MANUAL_TURN_COAST_TIME_S;
+    float lead = fminf(MANUAL_TURN_STOP_LEAD_MAX_DEG,
+                       RETURN_ALIGN_TOL_DEG + projected_rate * coast_time);
+    if (remaining <= lead)
+    {
+        settling = 1;
+        settle_tick = now;
+        Motor_Move(0, 0);
+        return 0;
+    }
+
+    if (direction * remainderf(heading - progress_heading, 360.0f) >= POSITION_PROGRESS_DEG)
+    {
+        progress_heading = heading;
+        progress_tick = now;
+    }
+    if (now - progress_tick >= POSITION_STALL_MS) return -1;
+
+    int limit = trims ? RETURN_ALIGN_TRIM_POWER : MISSION_TURN_MAX_PER;
+    if (!trims && remaining < MISSION_TURN_SLOW_DEG)
+        limit = MISSION_TURN_SLOW_MIN_PER + (int)(remaining *
+            (MISSION_TURN_MAX_PER - MISSION_TURN_SLOW_MIN_PER) / MISSION_TURN_SLOW_DEG);
+    // 加速按这次掉头持续时间计算，角度进展只刷新停转保护。
+    int power = MISSION_TURN_START_PER + (int)((now - ramp_tick) / MISSION_TURN_STEP_MS) * MISSION_TURN_STEP_PER;
+    Motor_Turn(direction * clamp(power, MISSION_TURN_START_PER, limit));
+    return 0;
+}
+
 //走到对应里程计位置 前进目标速度 X坐标 Y坐标
 void Odom_Move(int per, float tar_x, float tar_y)
 {
@@ -1289,12 +1479,83 @@ void Odom_Move(int per, float tar_x, float tar_y)
     static int pre_turn_decel_tick = 0;
 
     static int last_move_cmd_power = 0;
+    static uint32_t last_position_request;
+    static uint32_t position_progress_tick;
+    static float position_best_dist;
+    static float position_best_angle;
+    static float position_axis_x;
+    static float position_axis_y;
+    static float relative_target_x;
+    static float relative_target_y;
+    static int relative_start_x;
+    static int relative_start_y;
+    static uint8_t relative_start_valid;
+    static uint8_t position_finished;
+    static uint8_t return_aligned;
+    static int position_assist;
+
+    const int mode = ble_val1;
+    const int in_position = Position_IsMoveMode(mode);
+    const int new_position = in_position && position_request != last_position_request;
+    if (mode == POSITION_RELATIVE_MODE)
+    {
+        if (new_position)
+        {
+            // 第一拍把车体右向/前向位移换成世界坐标，后续保持同一个终点。
+            int x = odom_x;
+            int y = odom_y;
+            float yaw = fused_deg * 0.0174532925f;
+            float c = cosf(yaw);
+            float s = sinf(yaw);
+            if (per > 0 && (tar_x != 0.0f || tar_y != 0.0f))
+            {
+                relative_start_x = x;
+                relative_start_y = y;
+                relative_start_valid = 1;
+            }
+            relative_target_x = x + tar_x * c + tar_y * s;
+            relative_target_y = y - tar_x * s + tar_y * c;
+        }
+        tar_x = relative_target_x;
+        tar_y = relative_target_y;
+    }
+    else if (mode == POSITION_RETURN_MODE)
+    {
+        if (!relative_start_valid)
+        {
+            Motor_Move(0, 0);
+            return;
+        }
+        tar_x = relative_start_x;
+        tar_y = relative_start_y;
+    }
+    if (new_position)
+    {
+        last_position_request = position_request;
+        position_finished = 0;
+        return_aligned = 0;
+        has_last_target = 0;
+
+        float dx = tar_x - odom_x;
+        float dy = tar_y - odom_y;
+        float length = hypotf(dx, dy);
+        position_axis_x = length > 0.0f ? dx / length : 0.0f;
+        position_axis_y = length > 0.0f ? dy / length : 0.0f;
+    }
+    if (in_position && position_finished)
+    {
+        Motor_Move(0, 0);
+        return;
+    }
 
     if(per < 0)
         per = 0;
 
     if(per > 100)
         per = 100;
+
+    // 提高低速定点指令的目标轮速，速度参数 40 以上沿用原换算。
+    if (in_position && per < 40) per = clamp(per * 3 / 2, 0, 40);
 
     if(per == 0)
     {
@@ -1391,13 +1652,28 @@ void Odom_Move(int per, float tar_x, float tar_y)
 
     float tar_deg_pos = atan2f(dx, dy) * 180.0f / 3.14159265358979f;
 
+    if (in_position)
+    {
+        // 用起点到终点的直线作为参考，按沿线余量减速和停车。
+        // 横向误差沿途修正，避免临近终点时突然朝侧面转向。
+        dist = dx * position_axis_x + dy * position_axis_y;
+        float lateral_error = dx * position_axis_y - dy * position_axis_x;
+        float lookahead = mode == POSITION_RETURN_MODE ? RETURN_LOOKAHEAD_MM : POSITION_LOOKAHEAD_MM;
+        float correction_limit = mode == POSITION_RETURN_MODE ? RETURN_MAX_CORRECTION_DEG : POSITION_MAX_CORRECTION;
+        float correction = atan2f(lateral_error, lookahead) * 57.29578f;
+        correction = fmaxf(-correction_limit, fminf(correction_limit, correction));
+        tar_deg_pos = atan2f(position_axis_x, position_axis_y) * 57.29578f + correction;
+    }
+
     float heading = fused_deg;
     float diff_ang = tar_deg_pos - heading;
     if(diff_ang > 180.0f) diff_ang -= 360.0f;
     else if(diff_ang < -180.0f) diff_ang += 360.0f;
+    if (in_position) diff_ang = remainderf(tar_deg_pos - heading, 360.0f);
 
     if(dist <= DIST_TOLERANCE)
     {
+        if (in_position) position_finished = 1;
         PID_Reset(&pid_steer_yaw);
         PID_Reset(&pid_move_yaw);
         PID_Reset(&pid_move_L);
@@ -1419,8 +1695,46 @@ void Odom_Move(int per, float tar_x, float tar_y)
         return;
     }
 
+    if (mode == POSITION_RETURN_MODE && !return_aligned)
+    {
+        int alignment = Position_ReturnAlign(new_position, diff_ang, heading);
+        if (alignment <= 0)
+        {
+            if (alignment < 0)
+            {
+                position_finished = 1;
+                Motor_Move(0, 0);
+            }
+            return;
+        }
+        return_aligned = 1;
+        position_best_dist = dist;
+        position_best_angle = fabsf(diff_ang);
+        position_progress_tick = osKernelGetTickCount();
+    }
+
     const int in_mission = ble_val1 == MISSION_MODE;
     const int front_near = in_mission && Mission_FrontNear();
+    uint32_t position_wait_ms = 0;
+    if (in_position)
+    {
+        uint32_t now = osKernelGetTickCount();
+        float angle = fabsf(diff_ang);
+        if (new_position || dist <= position_best_dist - POSITION_PROGRESS_MM ||
+            (last_branch == ODOM_BRANCH_TURN && angle <= position_best_angle - POSITION_PROGRESS_DEG))
+        {
+            position_best_dist = dist;
+            position_best_angle = angle;
+            position_progress_tick = now;
+        }
+        position_wait_ms = now - position_progress_tick;
+        if (position_wait_ms >= POSITION_STALL_MS)
+        {
+            position_finished = 1;
+            Motor_Move(0, 0);
+            return;
+        }
+    }
     if(last_branch == ODOM_BRANCH_PRE_TURN)
     {
         if (front_near) pre_turn_decel_power = 0;
@@ -1460,9 +1774,15 @@ void Odom_Move(int per, float tar_x, float tar_y)
         }
     }
 
-    const float turn_threshold = in_mission
-        ? (last_branch == ODOM_BRANCH_MOVE ? MISSION_REALIGN_DEG : MISSION_ALIGN_DEG)
-        : TURN_THRESHOLD;
+    float turn_threshold = TURN_THRESHOLD;
+    if (in_mission)
+        turn_threshold = last_branch == ODOM_BRANCH_MOVE ? MISSION_REALIGN_DEG : MISSION_ALIGN_DEG;
+    if (in_position)
+    {
+        turn_threshold = POSITION_ALIGN_DEG;
+        if (last_branch == ODOM_BRANCH_MOVE) turn_threshold = POSITION_REALIGN_DEG;
+        if (last_branch == ODOM_BRANCH_TURN) turn_threshold = POSITION_TURN_RESUME_DEG;
+    }
     // 到角度后允许少量惯性过冲，先直行修正，避免立即反转并原地摆头。
     const int mission_turn_overshot = in_mission && last_branch == ODOM_BRANCH_TURN &&
         mission_turn_direction != 0 && diff_ang * mission_turn_direction < 0.0f &&
@@ -1541,6 +1861,13 @@ void Odom_Move(int per, float tar_x, float tar_y)
             int command = direction * clamp(power, MISSION_TURN_START_PER, limit);
             Motor_Turn(command);
         }
+        else if (in_position)
+        {
+            int direction = diff_ang > 0.0f ? 1 : -1;
+            int power = MISSION_TURN_START_PER +
+                (int)(position_wait_ms / MISSION_TURN_STEP_MS) * MISSION_TURN_STEP_PER;
+            Motor_Turn(direction * clamp(power, MISSION_TURN_START_PER, MISSION_TURN_MAX_PER));
+        }
         else
         {
             int turn_limit = per < ODOM_STEER_PER_MAX ? per : ODOM_STEER_PER_MAX;
@@ -1564,6 +1891,7 @@ void Odom_Move(int per, float tar_x, float tar_y)
     {
         if(last_branch != ODOM_BRANCH_MOVE)
         {
+            position_assist = 0;
             move_ramp_power = ODOM_RAMP_START_PER;
             move_ramp_tick = 0;
 
@@ -1593,6 +1921,7 @@ void Odom_Move(int per, float tar_x, float tar_y)
         }
 
         float slow_dist = in_mission ? MISSION_SLOW_DIST_MM : per * ODOM_SLOW_K;
+        if (in_position) slow_dist = POSITION_SLOW_DIST_MM;
         float slow_power;
 
         if(slow_dist <= 1.0f)
@@ -1608,8 +1937,9 @@ void Odom_Move(int per, float tar_x, float tar_y)
             slow_power = per * dist / slow_dist;
         }
 
-        if(slow_power < ODOM_MOVE_PER_MIN)
-            slow_power = ODOM_MOVE_PER_MIN;
+        int minimum = in_position ? POSITION_SLOW_MIN_PER : ODOM_MOVE_PER_MIN;
+        if(slow_power < minimum)
+            slow_power = minimum;
 
         float final_power = slow_power;
 
@@ -1622,7 +1952,24 @@ void Odom_Move(int per, float tar_x, float tar_y)
         if(final_power < 0.0f)
             final_power = 0.0f;
 
-        PID_Move_Gyro(&pid_move_yaw, &pid_move_L, &pid_move_R, (int)final_power, speed_L_f, speed_R_f, tar_deg_pos, fused_deg);
+        if (in_position)
+        {
+            // 有进展后逐渐撤掉助力，避免到达采样点时直接降输出。
+            position_assist = clamp(position_assist - 2, 0, POSITION_ASSIST_MAX);
+            if (position_wait_ms >= POSITION_ASSIST_DELAY_MS)
+            {
+                unsigned steps = (position_wait_ms - POSITION_ASSIST_DELAY_MS) / POSITION_ASSIST_STEP_MS;
+                int assist = clamp(POSITION_ASSIST_START + (int)steps * POSITION_ASSIST_STEP,
+                                   0, POSITION_ASSIST_MAX);
+                if (assist > position_assist) position_assist = assist;
+            }
+            PID_Move_Gyro_WithAssist(&pid_move_yaw, &pid_move_L, &pid_move_R, (int)final_power,
+                                     speed_L_f, speed_R_f, tar_deg_pos, fused_deg, position_assist,
+                                     mode);
+        }
+        else
+            PID_Move_Gyro(&pid_move_yaw, &pid_move_L, &pid_move_R, (int)final_power,
+                          speed_L_f, speed_R_f, tar_deg_pos, fused_deg);
 
         last_move_cmd_power = (int)final_power;
 
@@ -1790,6 +2137,47 @@ void OGM_UpdateCellState(int x, int y)
 static uint8_t ogm_scan_free[MAP_FLAGS_BYTES];
 static uint8_t ogm_scan_hit[MAP_FLAGS_BYTES];
 
+// 雷达装在车身中心后方。落在椭圆车身内的近距回波来自车体或安装件，
+// 不应在地图上形成障碍；额外 10 mm 覆盖安装位置和测距误差。
+static int OGM_IsSelfReturn(int x, int y)
+{
+    const float half_width = ROBOT_WIDTH_MM / 2.0f + 10.0f;
+    const float half_length = ROBOT_LENGTH_MM / 2.0f + 10.0f;
+    float body_x = x / half_width;
+    float body_y = (y - LIDAR_REAR_OFFSET_MM) / half_length;
+    return body_x * body_x + body_y * body_y <= 1.0f;
+}
+
+// 单个角度格的回波不足以在 10 cm 地图上确认为墙。
+// 邻近 4 度内至少还要有两个位置接近的点；距离越远，允许的间距越大。
+// 只用于建图，原始雷达显示和前方停车测距仍保留全部回波。
+static int OGM_HasNeighbourSupport(unsigned bin)
+{
+    int x = ogm_cloud[bin][0];
+    int y = ogm_cloud[bin][1];
+    int range = abs(x) > abs(y) ? abs(x) : abs(y);
+    int max_gap = 160 + range / 25;
+    if (max_gap > 750) max_gap = 750;
+    int supporters = 0;
+
+    for (int offset = -2; offset <= 2; ++offset)
+    {
+        if (offset == 0) continue;
+        int neighbour = (int)bin + offset;
+        if (neighbour < 0) neighbour += RADAR_BINS;
+        if (neighbour >= RADAR_BINS) neighbour -= RADAR_BINS;
+        int nx = ogm_cloud[neighbour][0];
+        int ny = ogm_cloud[neighbour][1];
+        if ((nx == 0 && ny == 0) || OGM_IsSelfReturn(nx, ny)) continue;
+        int dx = nx - x;
+        int dy = ny - y;
+        if (abs(dx) > max_gap || abs(dy) > max_gap) continue;
+        if (dx * dx + dy * dy <= max_gap * max_gap && ++supporters >= 2)
+            return 1;
+    }
+    return 0;
+}
+
 static void OGM_RayCast(int x0, int y0, int x1, int y1)
 {
     int dx = abs(x1 - x0);
@@ -1849,6 +2237,9 @@ void OGM_Update(int robot_x_mm, int robot_y_mm, float robot_deg)
         int yl = ogm_cloud[i][1];
 
         if(xl == 0 && yl == 0)
+            continue;
+
+        if (OGM_IsSelfReturn(xl, yl) || !OGM_HasNeighbourSupport(i))
             continue;
 
         int xw, yw;
@@ -2574,6 +2965,24 @@ static int Mission_CloseTo(int x, int y)
     return dx * dx + dy * dy <= MISSION_REACH_MM * MISSION_REACH_MM;
 }
 
+// 记录实际走过的中心线，返程时优先按反序跟随。容量满时抽稀旧点，
+// 每段仍会经过地图的车体膨胀碰撞检查，不能安全直达就交给 A*。
+static void Mission_RecordTrail(void)
+{
+    WorldPoint last = mission.trail[mission.trail_count - 1];
+    int dx = odom_x - last.x_mm;
+    int dy = odom_y - last.y_mm;
+    if (dx * dx + dy * dy < MISSION_TRAIL_STEP_MM * MISSION_TRAIL_STEP_MM) return;
+    if (mission.trail_count == MISSION_TRAIL_POINTS)
+    {
+        uint16_t next = 1;
+        for (uint16_t i = 2; i < mission.trail_count; i += 2)
+            mission.trail[next++] = mission.trail[i];
+        mission.trail_count = next;
+    }
+    mission.trail[mission.trail_count++] = (WorldPoint){odom_x, odom_y};
+}
+
 static void Mission_Begin(int id, int config)
 {
     memset(&mission, 0, sizeof(mission));
@@ -2620,6 +3029,8 @@ static void Mission_Begin(int id, int config)
 
     OGM_Init();
     map_lidar_ready = 0;
+    mission.trail[0] = (WorldPoint){0, 0};
+    mission.trail_count = 1;
     mission.active = 1;
     mission.status = MISSION_MAPPING;
 }
@@ -2736,6 +3147,7 @@ static void Mission_Update(uint32_t now)
         mission.status = MISSION_BLOCKED;
         return;
     }
+    if (!mission.returning) Mission_RecordTrail();
     if (mission.has_frontier &&
         Mission_CloseTo(MapToWorldX(mission.frontier.x), MapToWorldY(mission.frontier.y)))
     {
@@ -2747,6 +3159,8 @@ static void Mission_Update(uint32_t now)
     {
         nav_target_valid = 0;
         mission.returning = 1;
+        mission.trail_index = (int16_t)mission.trail_count - 2;
+        mission.follow_trail = 1;
         mission.has_frontier = 0;
         memset(mission.visited, 0, sizeof(mission.visited));
     }
@@ -2761,14 +3175,60 @@ static void Mission_Update(uint32_t now)
     int gx = mission.returning ? MAP_ORIGIN_X : WorldToMapX(mission.goal.x_mm);
     int gy = mission.returning ? MAP_ORIGIN_Y : WorldToMapY(mission.goal.y_mm);
     mission_free_only = 1;
+    if (mission.returning && mission.follow_trail)
+    {
+        while (mission.trail_index >= 0 &&
+               Mission_CloseTo(mission.trail[mission.trail_index].x_mm,
+                               mission.trail[mission.trail_index].y_mm))
+            --mission.trail_index;
+        if (mission.trail_index >= 0)
+        {
+            int16_t target_index = mission.trail_index;
+            WorldPoint waypoint = mission.trail[target_index];
+            int tx = WorldToMapX(waypoint.x_mm);
+            int ty = WorldToMapY(waypoint.y_mm);
+            if (!AStar_IsBlockedInflated(tx, ty) &&
+                Navigation_LineFree_Supercover(sx, sy, tx, ty))
+            {
+                // 沿已走过的安全直线向前看，避免每 10 cm 路点都减速停顿。
+                for (int16_t i = target_index - 1; i >= 0; --i)
+                {
+                    WorldPoint ahead = mission.trail[i];
+                    int dx = ahead.x_mm - odom_x;
+                    int dy = ahead.y_mm - odom_y;
+                    if (dx * dx + dy * dy >
+                        MISSION_TRAIL_LOOKAHEAD_MM * MISSION_TRAIL_LOOKAHEAD_MM) break;
+                    int ax = WorldToMapX(ahead.x_mm);
+                    int ay = WorldToMapY(ahead.y_mm);
+                    if (AStar_IsBlockedInflated(ax, ay) ||
+                        !Navigation_LineFree_Supercover(sx, sy, ax, ay)) break;
+                    target_index = i;
+                    waypoint = ahead;
+                }
+                mission.trail_index = target_index;
+                nav_target_x_mm = waypoint.x_mm;
+                nav_target_y_mm = waypoint.y_mm;
+                nav_target_valid = 1;
+                mission.status = MISSION_TO_START;
+                nav_smooth_path[0] = (WorldPoint){odom_x, odom_y};
+                nav_smooth_path[1] = waypoint;
+                nav_smooth_path_len = 2;
+                mission_free_only = 0;
+                return;
+            }
+        }
+        mission.follow_trail = 0;
+        nav_target_valid = 0;
+    }
     if (nav_target_valid)
     {
         int dx = nav_target_x_mm - odom_x;
         int dy = nav_target_y_mm - odom_y;
         int tx = WorldToMapX(nav_target_x_mm);
         int ty = WorldToMapY(nav_target_y_mm);
-        // 当前路点还可到达时继续跟踪，在到点或路段受阻时再规划。
-        if (dx * dx + dy * dy > DIST_TOLERANCE * DIST_TOLERANCE && !Mission_FrontStops() &&
+        // 近距回波由 Mission_CanDrive() 暂停电机；单次测距波动不丢弃当前路点。
+        // 只有路点到达或地图确认路段受阻时才重新规划。
+        if (dx * dx + dy * dy > DIST_TOLERANCE * DIST_TOLERANCE &&
             !AStar_IsBlockedInflated(tx, ty) && Navigation_LineFree_Supercover(sx, sy, tx, ty))
         {
             mission_free_only = 0;
@@ -4531,9 +4991,9 @@ void StartControlUpdate(void *argument)
 	  }
 	  else if(ble_val1 == 2)
 	  {
-		  Manual_Turn_Update(ble_val2, ble_val3, fused_deg);
+		  Manual_Turn_Update(ble_val2, ble_val3, ble_val4 == MANUAL_TURN_RELATIVE_FLAG, fused_deg);
 	  }
-	  else if(ble_val1 == 3)
+	  else if(Position_IsMoveMode(ble_val1))
 	  {
 		  Odom_Move(ble_val2, ble_val3, ble_val4);
 	  }
@@ -4692,13 +5152,17 @@ void StartMappingTask(void *argument)
 
           if (OGM_Generate_PointCloud(points, sizeof(points) / sizeof(points[0])) >= 12)
           {
-              OGM_Update(robot_x_mm, robot_y_mm, robot_deg);
+              // 返程沿已验证路线行驶，地图固定；实时近障检测仍在下方更新。
+              if (!mission.returning) OGM_Update(robot_x_mm, robot_y_mm, robot_deg);
               unsigned nearest = 0;
               for (unsigned i = 0; i < RADAR_BINS; ++i)
               {
                   int x = ogm_cloud[i][0];
                   int y = ogm_cloud[i][1];
-                  if (y > 0 && abs(x) <= ROBOT_WIDTH_MM / 2 + 20 && (!nearest || (unsigned)y < nearest))
+                   // 车体/安装件的自反射不能触发前方急停；车身外的近障仍照常停车。
+                   if (y > 0 && !OGM_IsSelfReturn(x, y) &&
+                       abs(x) <= ROBOT_WIDTH_MM / 2 + 20 &&
+                       (!nearest || (unsigned)y < nearest))
                       nearest = (unsigned)y;
               }
               map_front_mm = nearest;
